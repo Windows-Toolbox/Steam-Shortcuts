@@ -31,6 +31,8 @@
   "entry.unnamed": { "de": "(ohne Namen)", "en": "(no name)" },
   "entry.new_name": { "de": "Neuer Eintrag", "en": "New entry" },
   "entry.in": { "de": "In Steam – über Steam gestartet geht der Steam Controller", "en": "In Steam – started through Steam, the Steam Controller works" },
+  "entry.accounts": { "de": "In der Steam-Liste von: {names}", "en": "In the Steam list of: {names}" },
+  "entry.accounts.none": { "de": "In keiner Steam-Liste", "en": "In no Steam list" },
   "entry.not": { "de": "Nicht in Steam", "en": "Not in Steam" },
   "entry.waits_add": { "de": "Wird in Steam eingetragen, sobald Steam beendet wird", "en": "Written into Steam the moment Steam is closed" },
   "entry.waits_remove": { "de": "Wird aus Steam entfernt, sobald Steam beendet wird", "en": "Removed from Steam the moment Steam is closed" },
@@ -63,6 +65,19 @@
   "entry.desktop.made": { "de": "Desktop-Verknüpfung über Steam: {file}", "en": "Desktop shortcut through Steam: {file}" },
   "entry.desktop.from": { "de": "Vom Desktop: {file}", "en": "From the desktop: {file}" },
   "entry.remove": { "de": "Aus der Liste nehmen", "en": "Take off the list" },
+  "page.accounts": { "de": "Steam-Konten", "en": "Steam accounts" },
+  "page.accounts.which": { "de": "Einträge kommen in die Liste von", "en": "Entries go into the list of" },
+  "page.accounts.auto": { "de": "Automatisch – dem angemeldeten Konto (jetzt: {name})", "en": "Automatic – the account signed in (now: {name})" },
+  "page.accounts.chosen": { "de": "Ausgewählten Konten", "en": "Chosen accounts" },
+  "page.accounts.auto.text": {
+    "de": "Geschrieben wird in die Liste des Kontos, das in Steam angemeldet ist – ist Steam zu, des zuletzt angemeldeten. Andere Konten auf diesem PC bleiben, wie sie sind.",
+    "en": "The list of the account signed in to Steam is written – while Steam is closed, of the one signed in last. Other accounts on this PC are left as they are."
+  },
+  "page.accounts.chosen.text": {
+    "de": "Jedes eingeschaltete Konto bekommt alle Einträge, die in Steam sollen. Aus ausgeschalteten Konten nimmt das Programm seine eigenen Einträge wieder heraus – fremde Einträge bleiben in jeder Liste unberührt. Wie immer wird geschrieben, sobald Steam zu ist.",
+    "en": "Every account switched on gets all entries that are wanted in Steam. From accounts switched off this program takes its own entries out again – entries of others stay untouched in every list. As always, it is written the moment Steam is closed."
+  },
+  "page.accounts.account": { "de": "{name} – Konto {id}", "en": "{name} – account {id}" },
   "page.steam": { "de": "Steam", "en": "Steam" },
   "page.steam.no_account": { "de": "kein Konto gefunden", "en": "no account found" },
   "page.steam.text": {
@@ -98,6 +113,7 @@
   "toast.removed": { "de": "Aus der Liste: {name}", "en": "Off the list: {name}" },
   "error.read": { "de": "Steams Liste lässt sich nicht lesen: {error}", "en": "Steam's list cannot be read: {error}" },
   "error.write": { "de": "Steams Liste ließ sich nicht schreiben: {error}", "en": "Steam's list could not be written: {error}" },
+  "error.none_chosen": { "de": "Kein Steam-Konto ausgewählt – es wird nichts geschrieben", "en": "No Steam account chosen – nothing is written" },
   "error.no_account": { "de": "Kein Steam-Konto gefunden – einmal in Steam anmelden", "en": "No Steam account found – sign in to Steam once" },
   "error.quit": { "de": "Steam hat sich nicht beenden lassen – von Hand beenden, dann wird eingetragen", "en": "Steam did not quit – quit it by hand, then it is written" }
 }

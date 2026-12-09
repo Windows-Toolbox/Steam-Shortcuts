@@ -33,16 +33,21 @@ changes should be written whenever Steam is closed. Everything else is on the pr
   with, the address as option. Ubisoft Connect started through Steam passes the controller on to the game it starts
   (tried with Rayman Legends). It should not be running outside Steam already.
 
+- **Steam accounts** (more than one account on the PC): **Automatic** (the default) writes the list of the account
+  signed in – while Steam is closed, of the one signed in last – and leaves the other accounts as they are.
+  **Chosen accounts** gives every account switched on all entries, and takes this program's entries out of the
+  accounts switched off again. Each entry names whose lists hold it.
+
 Entries in Steam's list that this program did not make stay untouched; before every write the list is copied into
-`data\steam-backup\` (the last ten). Shortcuts on the desktop of all users need administrator rights to be changed –
+`data\steam-backup\<account>\` (the last ten per account). Shortcuts on the desktop of all users need administrator rights to be changed –
 the page says so.
 
 ## How it works
 
 | File | What it holds |
 |---|---|
-| `src\main.rs` | settings, the page, the buttons, the worker (looks at Steam every two seconds, writes what waits the moment Steam is closed, restarts Steam when asked) |
-| `src\steam.rs` | finding Steam (registry `HKCU\Software\Valve\Steam`) and the account (signed in now, else last – `loginusers.vdf`), quitting (`steam.exe -shutdown`) and starting it, reading and writing `userdata\<account>\config\shortcuts.vdf`, the program behind an address |
+| `src\main.rs` | settings, the page, the buttons, the worker (looks at Steam every two seconds – running or closed, which account, every account's list – writes what waits the moment Steam is closed, restarts Steam when asked) |
+| `src\steam.rs` | finding Steam (registry `HKCU\Software\Valve\Steam`), its accounts (`userdata\<number>`, names from `loginusers.vdf`) and the one signed in (now, else last: the latest `timestamp`), quitting (`steam.exe -shutdown`) and starting it, reading and writing `userdata\<account>\config\shortcuts.vdf`, the program behind an address |
 | `src\vdf.rs` | Steam's binary VDF (the list; unknown parts kept byte for byte) and a reader for its text VDF |
 | `src\desktop.rs` | the desktops (yours and all users'), reading `.lnk` (format MS-SHLLINK) and `.url`, pointing at Steam and back |
 | `src\icons.rs` | where the desktop shows an icon: read before a shortcut is replaced, given to the new file after (Explorer's `IFolderView`, through the `windows` crate) |
@@ -70,6 +75,10 @@ throw-away shortcut that is on the desktop for a moment (the place test).
 
 - ✔ reading Steam's real list and rebuilding it byte for byte (read only)
 - ✔ finding Steam, the account, the program behind `uplay://` on the real PC (read only)
+- ✔ two accounts (in a throw-away Steam folder): automatic writes only the signed-in one's list, chosen accounts
+  get the entries and lose them when switched off, an entry of someone else stays in every list
+- ◐ two accounts on the real PC (found 2026-11-25: entries had gone into the other account's list, because the
+  account was only looked at once when the program started)
 - ✔ reading every shortcut on the real desktops
 - ✔ a replaced desktop icon keeps its place, both ways – `cargo test a_replaced_icon_keeps_its_place -- --ignored`
   puts a throw-away shortcut on the real desktop for a moment, away from the first free place, and deletes it after

@@ -177,21 +177,71 @@ fn tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// The SteamID64 of the account last signed in, from `loginusers.vdf` (`"MostRecent" "1"`).
+/// The SteamID64 of the account last signed in, from `loginusers.vdf`: the one marked `"MostRecent" "1"` – newer
+/// Steams no longer write that, then the one with the latest `"timestamp"` (Steam sets it at every sign-in).
 pub fn most_recent_user(loginusers: &str) -> Option<u64> {
     let t = tokens(loginusers);
     let mut current: Option<u64> = None;
+    let mut latest: Option<(u64, u64)> = None;
     let mut depth = 0;
     for (i, tok) in t.iter().enumerate() {
+        let next = t.get(i + 1).map(String::as_str);
         match tok.as_str() {
             "{" => depth += 1,
             "}" => depth -= 1,
-            _ if depth == 1 && t.get(i + 1).map(String::as_str) == Some("{") => current = tok.parse().ok(),
-            _ if depth == 2 && tok.eq_ignore_ascii_case("MostRecent") && t.get(i + 1).map(String::as_str) == Some("1") => return current,
+            _ if depth == 1 && next == Some("{") => current = tok.parse().ok(),
+            _ if depth == 2 && tok.eq_ignore_ascii_case("MostRecent") && next == Some("1") => return current,
+            _ if depth == 2 && tok.eq_ignore_ascii_case("timestamp") => {
+                if let (Some(id), Some(time)) = (current, next.and_then(|n| n.parse::<u64>().ok()))
+                    && latest.is_none_or(|(_, t)| time > t)
+                {
+                    latest = Some((id, time));
+                }
+            }
             _ => {}
         }
     }
-    None
+    latest.map(|(id, _)| id)
+}
+
+/// Every account in `loginusers.vdf` with the name to show for it: "PersonaName (AccountName)".
+pub fn login_names(loginusers: &str) -> Vec<(u64, String)> {
+    let t = tokens(loginusers);
+    let mut out: Vec<(u64, String, String)> = vec![];
+    let mut depth = 0;
+    for (i, tok) in t.iter().enumerate() {
+        let next = t.get(i + 1).map(String::as_str);
+        match tok.as_str() {
+            "{" => depth += 1,
+            "}" => depth -= 1,
+            _ if depth == 1 && next == Some("{") => {
+                if let Ok(id) = tok.parse() {
+                    out.push((id, String::new(), String::new()));
+                }
+            }
+            _ if depth == 2 && tok.eq_ignore_ascii_case("PersonaName") => {
+                if let (Some(last), Some(n)) = (out.last_mut(), next) {
+                    last.1 = n.to_string();
+                }
+            }
+            _ if depth == 2 && tok.eq_ignore_ascii_case("AccountName") => {
+                if let (Some(last), Some(n)) = (out.last_mut(), next) {
+                    last.2 = n.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    out.into_iter()
+        .map(|(id, persona, account)| {
+            let name = match (persona.trim(), account.trim()) {
+                ("", a) => a.to_string(),
+                (p, "") => p.to_string(),
+                (p, a) => format!("{p} ({a})"),
+            };
+            (id, name)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -282,17 +332,27 @@ pub mod tests {
 }"#;
         assert_eq!(most_recent_user(text), Some(76561198852943953));
         assert_eq!(most_recent_user(r#""users" { "1" { "MostRecent" "0" } }"#), None);
+        // Newer Steams: no MostRecent, the latest sign-in wins (two accounts on one PC).
+        let text = r#""users" { "76561198852943952" { "AccountName" "a" "timestamp" "1795639630" }
+            "76561198789086023" { "AccountName" "b" "timestamp" "1795626056" } }"#;
+        assert_eq!(most_recent_user(text), Some(76561198852943952));
+        let text = r#""users" { "2" { "timestamp" "5" } "3" { "timestamp" "9" } "4" { "timestamp" "7" } }"#;
+        assert_eq!(most_recent_user(text), Some(3));
+        let text = r#""users" { "7" { "AccountName" "max" "PersonaName" "ItsMaxx" } "8" { "AccountName" "viola" } }"#;
+        assert_eq!(login_names(text), vec![(7, "ItsMaxx (max)".to_string()), (8, "viola".to_string())]);
     }
 
-    /// The real file on this PC, read only: it reads, and writing it gives the same bytes.
+    /// The real files on this PC (every account's), read only: they read, and writing them gives the same bytes.
     #[test]
     #[ignore]
     fn the_real_file() {
         let Some(steam) = crate::steam::Steam::find() else { return };
-        let Some(file) = steam.shortcuts_file() else { return };
-        let data = std::fs::read(&file).unwrap();
-        let (name, values) = read(&data).unwrap();
-        println!("{} entries in {}", values.len(), file.display());
-        assert_eq!(write(&name, &values), data);
+        for a in steam.accounts() {
+            let Some(file) = steam.shortcuts_file_of(a.id).filter(|f| f.exists()) else { continue };
+            let data = std::fs::read(&file).unwrap();
+            let (name, values) = read(&data).unwrap();
+            println!("{} entries in {}", values.len(), file.display());
+            assert_eq!(write(&name, &values), data);
+        }
     }
 }

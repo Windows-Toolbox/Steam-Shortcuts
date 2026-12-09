@@ -15,6 +15,13 @@ use crate::vdf::{self, Value};
 /// SteamID64 = this + account id (the number of the folder in `userdata`).
 const STEAM_ID_BASE: u64 = 76_561_197_960_265_728;
 
+/// A Steam account on this PC: its number (the folder in `userdata`) and its name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Account {
+    pub id: u32,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Steam {
     pub dir: PathBuf,
@@ -62,18 +69,37 @@ impl Steam {
         if !exe.exists() {
             return None;
         }
-        let active = reg_number(HKEY_CURRENT_USER, r"Software\Valve\Steam\ActiveProcess", "ActiveUser").filter(|&a| a != 0);
-        let account = active.or_else(|| {
-            let text = std::fs::read_to_string(dir.join("config").join("loginusers.vdf")).ok()?;
-            vdf::most_recent_user(&text).and_then(|id| u32::try_from(id.checked_sub(STEAM_ID_BASE)?).ok())
-        });
+        let account = account(&dir);
         Some(Steam { dir, exe, account })
     }
 
-    /// The list of non-Steam games of the account (it may not exist yet – Steam creates it with the first one).
-    pub fn shortcuts_file(&self) -> Option<PathBuf> {
-        let config = self.dir.join("userdata").join(self.account?.to_string()).join("config");
+    /// Looks again which account is signed in – on a PC with more than one Steam account it can change at any
+    /// time, so it is not only looked at once when the program starts.
+    pub fn refresh_account(&mut self) {
+        self.account = account(&self.dir);
+    }
+
+    /// The list of non-Steam games of an account (it may not exist yet – Steam creates it with the first one).
+    pub fn shortcuts_file_of(&self, account: u32) -> Option<PathBuf> {
+        let config = self.dir.join("userdata").join(account.to_string()).join("config");
         config.is_dir().then(|| config.join("shortcuts.vdf"))
+    }
+
+    /// Every account that has signed in to Steam on this PC (a folder in `userdata` with a `config` inside), with
+    /// its name from `loginusers.vdf` – the number if Steam does not know it any more.
+    pub fn accounts(&self) -> Vec<Account> {
+        let names = std::fs::read_to_string(self.dir.join("config").join("loginusers.vdf")).map(|t| vdf::login_names(&t)).unwrap_or_default();
+        let Ok(dirs) = std::fs::read_dir(self.dir.join("userdata")) else { return vec![] };
+        let mut out: Vec<Account> = dirs
+            .filter_map(|d| d.ok())
+            .filter_map(|d| d.file_name().to_str()?.parse::<u32>().ok().filter(|&id| id != 0 && d.path().join("config").is_dir()))
+            .map(|id| {
+                let name = names.iter().find(|(steam_id, _)| steam_id.checked_sub(STEAM_ID_BASE) == Some(id as u64)).map(|(_, n)| n.clone()).filter(|n| !n.is_empty());
+                Account { id, name: name.unwrap_or_else(|| id.to_string()) }
+            })
+            .collect();
+        out.sort_by_key(|a| a.id);
+        out
     }
 
     pub fn running(&self) -> bool {
@@ -101,6 +127,17 @@ impl Steam {
     pub fn start(&self) -> bool {
         kit::process::open(&self.exe.to_string_lossy())
     }
+}
+
+/// The account whose list is used: the one signed in now – while Steam is closed, the one signed in last (Steam
+/// signs in with it again when it starts). Only an account that has its folder in this Steam's `userdata`.
+fn account(dir: &Path) -> Option<u32> {
+    let has_folder = |a: u32| dir.join("userdata").join(a.to_string()).is_dir();
+    let active = reg_number(HKEY_CURRENT_USER, r"Software\Valve\Steam\ActiveProcess", "ActiveUser").filter(|&a| a != 0 && has_folder(a));
+    active.or_else(|| {
+        let text = std::fs::read_to_string(dir.join("config").join("loginusers.vdf")).ok()?;
+        vdf::most_recent_user(&text).and_then(|id| u32::try_from(id.checked_sub(STEAM_ID_BASE)?).ok())
+    })
 }
 
 /// The program a web-like address opens (`uplay://…` → Ubisoft Connect): its exe (quoted) and the options to give
@@ -220,8 +257,8 @@ pub fn read(file: &Path) -> Result<Vec<Shortcut>, String> {
 
 /// Brings the list in line: every entry of `want` is there with these fields (added or updated, by its number),
 /// every number in `remove` is gone. Entries of others stay untouched. Steam must be closed. The file as it was is
-/// copied into `backup` first.
-pub fn apply(file: &Path, want: &[Shortcut], remove: &[u32], backup: &Path) -> Result<(), String> {
+/// copied into `backup` first. `Ok(true)`: written; `Ok(false)`: it was in line already, nothing written.
+pub fn apply(file: &Path, want: &[Shortcut], remove: &[u32], backup: &Path) -> Result<bool, String> {
     let old = match std::fs::read(file) {
         Ok(d) => Some(d),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -245,14 +282,15 @@ pub fn apply(file: &Path, want: &[Shortcut], remove: &[u32], backup: &Path) -> R
     }
     let new = vdf::write(&name, &values);
     if old.as_deref() == Some(new.as_slice()) {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(old) = &old {
         save_backup(backup, old).map_err(|e| format!("backup: {e}"))?;
     }
     let temp = file.with_extension("vdf.new");
     std::fs::write(&temp, &new).map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, file).map_err(|e| e.to_string())
+    std::fs::rename(&temp, file).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn save_backup(dir: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -337,9 +375,10 @@ mod tests {
         let steam = Steam::find();
         println!("{steam:?}");
         if let Some(s) = steam {
-            println!("running: {}, list: {:?}", s.running(), s.shortcuts_file());
-            if let Some(f) = s.shortcuts_file() {
-                println!("{:#?}", read(&f));
+            println!("running: {}", s.running());
+            for a in s.accounts() {
+                let file = s.shortcuts_file_of(a.id);
+                println!("{a:?}: {:?}", file.as_deref().map(read));
             }
         }
         println!("uplay: {:?}", handler("uplay://launch/410/0"));

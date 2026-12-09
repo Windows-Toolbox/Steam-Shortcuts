@@ -16,6 +16,7 @@ mod icons;
 mod steam;
 mod vdf;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -56,6 +57,22 @@ pub struct Entry {
 #[serde(default)]
 pub struct Settings {
     pub entries: Vec<Entry>,
+    /// Which Steam accounts get the entries.
+    pub accounts: Accounts,
+    /// With `Accounts::Chosen`: account number (its folder in `userdata`) → gets the entries. Every account found
+    /// is put in – the one signed in at that moment on, the others off.
+    pub chosen: BTreeMap<String, bool>,
+}
+
+/// Which Steam accounts' lists the entries go into.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Accounts {
+    /// The account signed in (while Steam is closed: the one signed in last). Other accounts are left as they are.
+    #[default]
+    Auto,
+    /// The accounts switched on in `chosen`. From the others this program takes its own entries out again.
+    Chosen,
 }
 
 /// Where an entry stands with Steam.
@@ -74,8 +91,10 @@ struct App {
     running: bool,
     steam: Option<Steam>,
     steam_running: bool,
-    /// Steam's list as last read.
-    present: Vec<Shortcut>,
+    /// The Steam accounts on this PC.
+    accounts: Vec<steam::Account>,
+    /// Each account's list as last read.
+    present: BTreeMap<u32, Vec<Shortcut>>,
     /// "Restart Steam now" was pressed; the worker does it.
     restart: bool,
     restarting: bool,
@@ -132,56 +151,100 @@ impl Entry {
 
 impl App {
     fn new() -> App {
-        App { settings: Settings::default(), running: false, steam: Steam::find(), steam_running: false, present: vec![], restart: false, restarting: false, error: None, found: vec![] }
+        App { settings: Settings::default(), running: false, steam: Steam::find(), steam_running: false, accounts: vec![], present: BTreeMap::new(), restart: false, restarting: false, error: None, found: vec![] }
     }
 
-    fn standing(&self, e: &Entry) -> Standing {
-        let there = self.present.iter().find(|p| e.appid != 0 && p.appid == e.appid);
-        match (e.steam, there) {
-            (true, Some(p)) if *p == e.shortcut() => Standing::InSteam,
-            (true, _) => Standing::WaitsAdd,
-            (false, Some(_)) => Standing::WaitsRemove,
-            (false, None) => Standing::NotInSteam,
+    /// The accounts whose lists get the entries.
+    fn targets(&self, s: &Settings) -> Vec<u32> {
+        match s.accounts {
+            Accounts::Auto => self.steam.as_ref().and_then(|st| st.account).into_iter().collect(),
+            Accounts::Chosen => self.accounts.iter().filter(|a| s.chosen.get(&a.id.to_string()) == Some(&true)).map(|a| a.id).collect(),
         }
+    }
+
+    /// The accounts whose list holds the entry (by its number).
+    fn holding(&self, e: &Entry) -> Vec<u32> {
+        self.present.iter().filter(|(_, list)| e.appid != 0 && list.iter().any(|p| p.appid == e.appid)).map(|(a, _)| *a).collect()
+    }
+
+    /// In Steam = in the list of every target account, as this entry wants it – and with chosen accounts in no
+    /// other one. Not wanted = in no list at all.
+    fn standing(&self, s: &Settings, e: &Entry) -> Standing {
+        let holding = self.holding(e);
+        if !e.steam {
+            return if holding.is_empty() { Standing::NotInSteam } else { Standing::WaitsRemove };
+        }
+        let targets = self.targets(s);
+        let sc = e.shortcut();
+        let everywhere = !targets.is_empty() && targets.iter().all(|a| self.present.get(a).is_some_and(|list| list.contains(&sc)));
+        let stray = s.accounts == Accounts::Chosen && holding.iter().any(|a| !targets.contains(a));
+        if everywhere && !stray { Standing::InSteam } else { Standing::WaitsAdd }
     }
 
     fn waiting<'a>(&self, s: &'a Settings) -> Vec<&'a Entry> {
-        s.entries.iter().filter(|e| matches!(self.standing(e), Standing::WaitsAdd | Standing::WaitsRemove)).collect()
+        s.entries.iter().filter(|e| matches!(self.standing(s, e), Standing::WaitsAdd | Standing::WaitsRemove)).collect()
     }
 
-    /// Looks at Steam: running? its list?
+    fn account_name(&self, id: u32) -> String {
+        self.accounts.iter().find(|a| a.id == id).map_or_else(|| id.to_string(), |a| a.name.clone())
+    }
+
+    /// Looks at Steam: running? which account? the accounts and their lists?
     fn look(&mut self) {
-        let Some(steam) = &self.steam else { return };
+        let Some(steam) = &mut self.steam else { return };
+        let before = steam.account;
+        steam.refresh_account();
+        if steam.account != before {
+            app::log(&format!("Steam account: {}", steam.account.map_or_else(|| "none".to_string(), |a| a.to_string())));
+        }
         self.steam_running = steam.running();
-        if let Some(file) = steam.shortcuts_file() {
-            match steam::read(&file) {
-                Ok(list) => self.present = list,
-                Err(e) => self.error = Some(t!("error.read", error = e)),
+        self.accounts = steam.accounts();
+        let mut present = BTreeMap::new();
+        for a in &self.accounts {
+            if let Some(file) = steam.shortcuts_file_of(a.id) {
+                match steam::read(&file) {
+                    Ok(list) => {
+                        present.insert(a.id, list);
+                    }
+                    Err(e) => self.error = Some(t!("error.read", error = e)),
+                }
             }
         }
+        self.present = present;
+    }
+
+    /// Accounts found that `chosen` does not name yet – the one signed in on, the others off.
+    fn new_accounts(&self, s: &Settings) -> Vec<(String, bool)> {
+        let signed_in = self.steam.as_ref().and_then(|st| st.account);
+        self.accounts.iter().filter(|a| !s.chosen.contains_key(&a.id.to_string())).map(|a| (a.id.to_string(), Some(a.id) == signed_in)).collect()
     }
 
     /// Writes Steam's list so it holds what the entries want – only while Steam is closed.
     fn sync(&mut self, s: &Settings) {
+        self.look(); // first: the account may have changed
         let Some(steam) = self.steam.clone() else { return };
-        self.look();
         if self.steam_running || self.waiting(s).is_empty() {
             return;
         }
-        let Some(file) = steam.shortcuts_file() else {
-            self.error = Some(t!("error.no_account"));
-            return;
-        };
-        let want: Vec<Shortcut> = s.entries.iter().filter(|e| e.steam && e.appid != 0).map(Entry::shortcut).collect();
-        let remove: Vec<u32> = s.entries.iter().filter(|e| !e.steam && e.appid != 0).map(|e| e.appid).collect();
-        match steam::apply(&file, &want, &remove, &app::data_dir().join("steam-backup")) {
-            Ok(()) => {
-                self.error = None;
-                app::log(&format!("Steam's list written: {} of ours in it", want.len()));
-            }
-            Err(e) => {
-                app::log(&format!("writing Steam's list failed: {e}"));
-                self.error = Some(t!("error.write", error = e));
+        let targets = self.targets(s);
+        // No account to write into: still out with what is not wanted any more – but what is wanted stays where
+        // it is (with no account chosen it would otherwise go out of every list).
+        let nowhere = targets.is_empty();
+        self.error = nowhere.then(|| if s.accounts == Accounts::Chosen { t!("error.none_chosen") } else { t!("error.no_account") });
+        for a in self.accounts.clone() {
+            let Some(file) = steam.shortcuts_file_of(a.id) else { continue };
+            let target = targets.contains(&a.id);
+            let want: Vec<Shortcut> = if target { s.entries.iter().filter(|e| e.steam && e.appid != 0).map(Entry::shortcut).collect() } else { vec![] };
+            // Not wanted: out of every list. Wanted, but this account is not chosen: out of it (with "auto" the
+            // other accounts are left as they are).
+            let remove: Vec<u32> = s.entries.iter().filter(|e| e.appid != 0 && (!e.steam || (!target && !nowhere && s.accounts == Accounts::Chosen))).map(|e| e.appid).collect();
+            match steam::apply(&file, &want, &remove, &app::data_dir().join("steam-backup").join(a.id.to_string())) {
+                Ok(true) => app::log(&format!("Steam's list of {} ({}) written: {} of ours in it", a.name, a.id, want.len())),
+                Ok(false) => {}
+                Err(e) => {
+                    app::log(&format!("writing Steam's list of {} failed: {e}", a.name));
+                    self.error = Some(t!("error.write", error = e));
+                }
             }
         }
         self.look();
@@ -250,7 +313,7 @@ impl Program for App {
             });
             for (i, e) in s.entries.iter().enumerate() {
                 let k = |field: &str| format!("entries.{i}.{field}");
-                let standing = self.standing(e);
+                let standing = self.standing(s, e);
                 let (group, state, text) = match standing {
                     Standing::InSteam => ("in", Health::Ok, t!("entry.in")),
                     Standing::NotInSteam => ("not", Health::Unknown, t!("entry.not")),
@@ -286,6 +349,11 @@ impl Program for App {
                         }
                     }
                     p.text(t!("entry.steam_starts", exe = sc.exe, options = sc.options));
+                    // With more than one account: whose list holds it.
+                    if self.accounts.len() > 1 {
+                        let holding: Vec<String> = self.holding(e).into_iter().map(|a| self.account_name(a)).collect();
+                        p.text(if holding.is_empty() { t!("entry.accounts.none") } else { t!("entry.accounts", names = holding.join(", ")) });
+                    }
                     // Steam.
                     p.buttons(|b| match standing {
                         Standing::NotInSteam if self.steam_running => {
@@ -294,7 +362,7 @@ impl Program for App {
                         Standing::NotInSteam => {
                             b.button(t!("entry.add"), &format!("add_later:{}", e.id));
                         }
-                        Standing::WaitsAdd if e.appid != 0 && self.present.iter().any(|p| p.appid == e.appid) => {
+                        Standing::WaitsAdd if !self.holding(e).is_empty() => {
                             b.button(t!("entry.unsteam"), &format!("unsteam:{}", e.id));
                         }
                         Standing::WaitsAdd => {
@@ -335,8 +403,26 @@ impl Program for App {
                 });
             }
         });
+        p.section_closed(t!("page.accounts"), |p| {
+            let signed_in = steam.account.map_or_else(|| t!("page.steam.no_account"), |a| self.account_name(a));
+            let modes = [(Accounts::Auto, t!("page.accounts.auto", name = signed_in)), (Accounts::Chosen, t!("page.accounts.chosen"))];
+            p.choice(t!("page.accounts.which"), "accounts", &modes);
+            match s.accounts {
+                Accounts::Auto => p.text(t!("page.accounts.auto.text")),
+                Accounts::Chosen => {
+                    p.text(t!("page.accounts.chosen.text"));
+                    // A switch for every account found – the worker puts each into `chosen` the first time.
+                    for a in self.accounts.iter().filter(|a| s.chosen.contains_key(&a.id.to_string())) {
+                        p.switch(t!("page.accounts.account", name = a.name, id = a.id), &format!("chosen.{}", a.id));
+                    }
+                    if self.targets(s).is_empty() {
+                        p.status(t!("error.none_chosen"), Health::Warn);
+                    }
+                }
+            }
+        });
         p.section_closed(t!("page.steam"), |p| {
-            let account = steam.account.map_or_else(|| t!("page.steam.no_account"), |a| a.to_string());
+            let account = steam.account.map_or_else(|| t!("page.steam.no_account"), |a| format!("{} ({a})", self.account_name(a)));
             p.text(t!("page.steam.text", dir = steam.dir.display(), account = account, running = if self.steam_running { t!("page.steam.running") } else { t!("page.steam.closed") }));
             p.buttons(|b| {
                 b.button(t!("page.open_backup"), "open_backup");
@@ -359,7 +445,7 @@ impl Program for App {
         }
         let s = &self.settings;
         let waiting = self.waiting(s);
-        let in_steam = s.entries.iter().filter(|e| self.standing(e) == Standing::InSteam).count();
+        let in_steam = s.entries.iter().filter(|e| self.standing(s, e) == Standing::InSteam).count();
         let (state, text) = if self.restarting {
             (Health::Warn, t!("page.restarting"))
         } else if !waiting.is_empty() {
@@ -440,7 +526,7 @@ impl Program for App {
                     return None;
                 }
                 self.sync(s);
-                return Some(if self.standing(&s.entries[i]) == Standing::InSteam { t!("toast.in_steam", name = name) } else { t!("toast.later", name = name) });
+                return Some(if self.standing(s, &s.entries[i]) == Standing::InSteam { t!("toast.in_steam", name = name) } else { t!("toast.later", name = name) });
             }
             "unsteam" => {
                 if !s.entries[i].kept.is_empty() {
@@ -520,7 +606,8 @@ impl Program for App {
                 if !e.kept.is_empty() {
                     return Some(t!("toast.restore_first"));
                 }
-                if self.standing(e) != Standing::NotInSteam {
+                // Only what a Steam list really holds must go out first – an entry that waits to be added is not in one.
+                if !self.holding(e).is_empty() {
                     return Some(t!("toast.unsteam_first"));
                 }
                 let e = s.entries.remove(i);
@@ -547,14 +634,18 @@ fn work(rt: Runtime<App>) {
             if rt.with(|p, _| std::mem::take(&mut p.restart)) {
                 restart(&rt);
             }
-            let changed = rt.with(|p, s| {
-                let before = (p.steam_running, p.present.clone(), p.error.clone());
+            let (changed, new) = rt.with(|p, s| {
+                let before = (p.steam_running, p.present.clone(), p.error.clone(), p.accounts.clone());
                 p.look();
                 if !p.steam_running && !p.waiting(s).is_empty() {
                     p.sync(s);
                 }
-                before != (p.steam_running, p.present.clone(), p.error.clone())
+                (before != (p.steam_running, p.present.clone(), p.error.clone(), p.accounts.clone()), p.new_accounts(s))
             });
+            // An account seen for the first time gets its switch (saved like a click on the page).
+            if !new.is_empty() {
+                rt.update(|s| s.chosen.extend(new));
+            }
             if changed {
                 rt.changed();
             }
@@ -612,9 +703,14 @@ mod tests {
 
     #[test]
     fn page_keys_are_settings() {
-        let a = App { steam: Some(Steam { dir: "C:\\Steam".into(), exe: "C:\\Steam\\steam.exe".into(), account: Some(1) }), ..app() };
-        let s = Settings { entries: vec![game(), Entry::default()] };
+        let a = App { steam: steam(1), accounts: vec![steam::Account { id: 1, name: "Max".into() }, steam::Account { id: 2, name: "Viola".into() }], ..app() };
+        let s = Settings { entries: vec![game(), Entry::default()], ..Settings::default() };
         kit::page::check_keys_with(&s, |p| a.page(p, &s)).unwrap();
+        // Chosen accounts: a switch per account.
+        let s = Settings { accounts: Accounts::Chosen, chosen: [("1".to_string(), true), ("2".to_string(), false)].into(), ..s };
+        kit::page::check_keys_with(&s, |p| a.page(p, &s)).unwrap();
+        let s = kit::page::apply_set(&s, "chosen.2", serde_json::json!(true)).unwrap();
+        assert_eq!(s.chosen.get("2"), Some(&true));
         kit::page::check_keys::<Settings>(|p| a.page(p, &Settings::default())).unwrap();
     }
 
@@ -634,28 +730,97 @@ mod tests {
         assert_eq!(e.address(), "steam://rungameid/33554432");
     }
 
+    fn steam(account: u32) -> Option<Steam> {
+        Some(Steam { dir: "C:\\Steam".into(), exe: "C:\\Steam\\steam.exe".into(), account: Some(account) })
+    }
+
     #[test]
     fn standing_follows_steams_list() {
-        let mut a = app();
+        let mut a = App { steam: steam(1), ..app() };
+        let s = Settings::default();
         let mut e = game();
-        assert_eq!(a.standing(&e), Standing::NotInSteam);
+        assert_eq!(a.standing(&s, &e), Standing::NotInSteam);
         e.steam = true;
         e.appid = 5;
-        assert_eq!(a.standing(&e), Standing::WaitsAdd);
-        a.present = vec![e.shortcut()];
-        assert_eq!(a.standing(&e), Standing::InSteam);
+        assert_eq!(a.standing(&s, &e), Standing::WaitsAdd);
+        a.present.insert(1, vec![e.shortcut()]);
+        assert_eq!(a.standing(&s, &e), Standing::InSteam);
         e.args = "-x".into();
-        assert_eq!(a.standing(&e), Standing::WaitsAdd, "changed: written again");
+        assert_eq!(a.standing(&s, &e), Standing::WaitsAdd, "changed: written again");
         e.steam = false;
-        assert_eq!(a.standing(&e), Standing::WaitsRemove);
+        assert_eq!(a.standing(&s, &e), Standing::WaitsRemove);
         a.present.clear();
-        assert_eq!(a.standing(&e), Standing::NotInSteam);
+        assert_eq!(a.standing(&s, &e), Standing::NotInSteam);
+        // In another account's list only (what happened with two accounts): not in Steam for the one signed in.
+        e.args.clear();
+        e.steam = true;
+        a.present.insert(2, vec![e.shortcut()]);
+        assert_eq!(a.standing(&s, &e), Standing::WaitsAdd);
+        assert_eq!(a.holding(&e), vec![2]);
+    }
+
+    /// Two accounts in a throw-away Steam folder: "auto" writes only the signed-in one's list, chosen accounts get
+    /// the entries and lose them again when switched off, an entry of someone else stays untouched in every list.
+    #[test]
+    fn two_accounts() {
+        let dir = std::env::temp_dir().join(format!("steam-shortcuts-accounts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for id in ["1", "2"] {
+            std::fs::create_dir_all(dir.join("userdata").join(id).join("config")).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let base = 76_561_197_960_265_728u64;
+        let users = format!(r#""users" {{ "{}" {{ "AccountName" "max" "PersonaName" "Max" "timestamp" "9" }} "{}" {{ "AccountName" "viola" "timestamp" "5" }} }}"#, base + 1, base + 2);
+        std::fs::write(dir.join("config").join("loginusers.vdf"), users).unwrap();
+        let list = |id: &str| dir.join("userdata").join(id).join("config").join("shortcuts.vdf");
+        // Someone else's entry in account 2's list.
+        std::fs::write(list("2"), crate::vdf::tests::sample()).unwrap();
+        let theirs = steam::read(&list("2")).unwrap();
+        let names = |id: &str| steam::read(&list(id)).unwrap().into_iter().map(|s| s.name).collect::<Vec<_>>();
+
+        let mut a = App { steam: Some(Steam { dir: dir.clone(), exe: dir.join("steam.exe"), account: None }), ..app() };
+        a.look();
+        assert_eq!(a.steam.as_ref().unwrap().account, Some(1), "the latest sign-in (the real one has no folder here)");
+        assert_eq!(a.accounts.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Max (max)", "viola"]);
+        assert_eq!(a.new_accounts(&Settings::default()), vec![("1".to_string(), true), ("2".to_string(), false)]);
+
+        let e = Entry { steam: true, appid: 77, ..game() };
+        let mut s = Settings { entries: vec![e.clone()], ..Settings::default() };
+        a.sync(&s);
+        assert_eq!(names("1"), ["Game"]);
+        assert_eq!(names("2"), ["Ubisoft Connect"], "auto: only the account signed in");
+        assert_eq!(a.standing(&s, &e), Standing::InSteam);
+
+        // Chosen: both.
+        s.accounts = Accounts::Chosen;
+        s.chosen = [("1".to_string(), true), ("2".to_string(), true)].into();
+        assert_eq!(a.standing(&s, &e), Standing::WaitsAdd);
+        a.sync(&s);
+        assert_eq!((names("1"), names("2")), (vec!["Game".to_string()], vec!["Ubisoft Connect".to_string(), "Game".to_string()]));
+        assert_eq!(a.standing(&s, &e), Standing::InSteam);
+        // Account 1 switched off: ours out of it.
+        s.chosen.insert("1".into(), false);
+        assert_eq!(a.standing(&s, &e), Standing::WaitsAdd);
+        a.sync(&s);
+        assert!(names("1").is_empty());
+        assert_eq!(a.standing(&s, &e), Standing::InSteam);
+        // None chosen: nothing written, said so.
+        s.chosen.insert("2".into(), false);
+        a.sync(&s);
+        assert_eq!(names("2"), ["Ubisoft Connect", "Game"]);
+        assert!(a.error.as_deref().is_some_and(|t| t.contains("No Steam account chosen")));
+        // Not wanted any more: out of every list, theirs stays.
+        s.entries[0].steam = false;
+        a.sync(&s);
+        assert_eq!(steam::read(&list("2")).unwrap(), theirs);
+        assert_eq!(a.standing(&s, &s.entries[0]), Standing::NotInSteam);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn buttons() {
         let mut a = app();
-        let mut s = Settings { entries: vec![game()] };
+        let mut s = Settings { entries: vec![game()], ..Settings::default() };
         // Without Steam nothing is written, the entry waits.
         assert!(a.action("add_later:1", &mut s).unwrap().contains("Steam"));
         assert!(s.entries[0].steam && s.entries[0].appid & 0x8000_0000 != 0);
@@ -663,9 +828,13 @@ mod tests {
         a.action("unsteam:1", &mut s);
         a.action("add_later:1", &mut s);
         assert_eq!(s.entries[0].appid, appid, "the number stays");
+        // Really in a Steam list: first out of Steam.
+        a.present.insert(1, vec![s.entries[0].shortcut()]);
         assert!(a.action("remove:1", &mut s).unwrap().contains("Steam"), "first out of Steam");
-        a.action("unsteam:1", &mut s);
-        assert!(a.action("remove:1", &mut s).is_some());
+        assert_eq!(s.entries.len(), 1);
+        // Only waiting to be added, not in Steam's list (it went into another account's list): it can go.
+        a.present.clear();
+        assert!(a.action("remove:1", &mut s).unwrap().contains("Off the list"));
         assert!(s.entries.is_empty());
         a.action("new", &mut s);
         assert_eq!(s.entries.len(), 1);
@@ -676,7 +845,7 @@ mod tests {
 
     #[test]
     fn the_page_tells_the_standing() {
-        let mut a = App { steam: Some(Steam { dir: "C:\\Steam".into(), exe: "C:\\Steam\\steam.exe".into(), account: Some(1) }), running: true, ..app() };
+        let mut a = App { steam: steam(1), running: true, ..app() };
         let mut e = game();
         let page = |a: &App, s: &Settings| {
             let v = serde_json::to_value(s).unwrap();
@@ -684,7 +853,7 @@ mod tests {
             a.page(&mut b, s);
             serde_json::to_string(&b.finish()).unwrap()
         };
-        let s = Settings { entries: vec![e.clone()] };
+        let s = Settings { entries: vec![e.clone()], ..Settings::default() };
         let text = page(&a, &s);
         assert!(text.contains("add_later:1") && !text.contains("add_now:1"), "Steam closed: one button");
         a.steam_running = true;
@@ -692,10 +861,10 @@ mod tests {
         assert!(text.contains("add_now:1") && text.contains("add_later:1"), "Steam running: both");
         e.steam = true;
         e.appid = 9;
-        let s = Settings { entries: vec![e.clone()] };
+        let s = Settings { entries: vec![e.clone()], ..Settings::default() };
         let text = page(&a, &s);
         assert!(text.contains(r#""group":"waiting""#) && text.contains("\"restart\""), "waiting, with the restart button");
-        a.present = vec![e.shortcut()];
+        a.present.insert(1, vec![e.shortcut()]);
         let text = page(&a, &s);
         assert!(text.contains(r#""group":"in""#) && text.contains("play:1") && text.contains("link:1"));
         assert!(!text.contains("\"restart\""));
